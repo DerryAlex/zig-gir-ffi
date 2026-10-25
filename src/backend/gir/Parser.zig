@@ -539,7 +539,7 @@ fn parseArray(self: *Parser, allocator: Allocator) Error!gi.Type {
                     _type.zero_terminated = parseAttrBool(attr.value);
                     length_inited = true;
                 } else if (std.mem.eql(u8, attr.name, "c:type")) {
-                    discardAttr(attr);
+                    _type.c_type = try allocator.dupe(u8, attr.value);
                 } else return fail(token);
             },
             else => return fail(token),
@@ -1587,6 +1587,7 @@ fn parseType(self: *Parser, allocator: Allocator) Error!gi.Type {
                     }
                 } else if (std.mem.eql(u8, attr.name, "c:type")) {
                     const c_type = attr.value;
+                    _type.c_type = try allocator.dupe(u8, c_type);
                     var pointer_level = std.mem.count(u8, c_type, "*");
                     if (std.mem.containsAtLeast(u8, c_type, 1, "pointer")) pointer_level += 1;
                     if (pointer_level > 0) {

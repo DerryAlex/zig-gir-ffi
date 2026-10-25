@@ -1,4 +1,5 @@
 const std = @import("std");
+const Translator = @import("translate_c").Translator;
 
 pub fn getVersion() !std.SemanticVersion {
     const zon = @import("build.zig.zon");
@@ -54,6 +55,48 @@ pub fn build(b: *std.Build) !void {
 
     const run_step = b.step("run", "Run the app");
     run_step.dependOn(&run_cmd.step);
+
+    // ABI check step
+    const translate_c = b.dependency("translate_c", .{});
+    const translated_c = Translator.init(translate_c, .{
+        .name = "gtk_abi",
+        .c_source_file = b.path("test/abi/c.h"),
+        .target = target,
+        .optimize = optimize,
+        .link_system_libs = &.{
+            .{ .name = "gtk4" },
+        },
+    });
+
+    const abi_generate_cmd = b.addRunArtifact(exe);
+    abi_generate_cmd.addArgs(&.{
+        "-I",         "data/gir",
+        "-I",         "data/typelib",
+        "-o",         "test/abi/generated",
+        "--emit-abi",
+    });
+    abi_generate_cmd.addPassthruArgs();
+
+    const abi_test_module = b.createModule(.{
+        .root_source_file = b.path("test/abi/root.zig"),
+        .optimize = optimize,
+        .target = target,
+        .link_libc = true,
+        .strip = true,
+    });
+    abi_test_module.addImport("c", translated_c.mod);
+    const abi_filter = b.option([]const u8, "abi-filter", "Only run ABI tests containing this text");
+    const abi_filters: []const []const u8 = if (abi_filter) |filter| &.{filter} else &.{};
+    const abi_test = b.addTest(.{
+        .name = "abi-check",
+        .root_module = abi_test_module,
+        .filters = abi_filters,
+    });
+    abi_test.step.dependOn(&abi_generate_cmd.step);
+    const run_abi_test = b.addRunArtifact(abi_test);
+
+    const abi_check_step = b.step("abi-check", "Check generated bindings against the C ABI");
+    abi_check_step.dependOn(&run_abi_test.step);
 
     // Dist step
     const run_tar = b.addSystemCommand(&.{ "tar", "cahf" });

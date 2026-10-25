@@ -670,6 +670,7 @@ pub const Type = struct {
     interface: ?*Base = null,
     interface_is_callback: bool = false,
     // c type information
+    c_type: []const u8 = &.{},
     pointer_level: ?usize = null,
 
     pub fn init(allocator: Allocator, name: []const u8) Allocator.Error!Type {
@@ -689,6 +690,7 @@ pub const Type = struct {
             i.deinit(allocator);
             allocator.destroy(i);
         }
+        allocator.free(self.c_type);
         self.base.deinit(allocator);
     }
 

@@ -5,6 +5,7 @@ const fatal = std.process.fatal;
 const Io = std.Io;
 const CliOptions = @import("CliOptions.zig");
 const gi = @import("gi.zig");
+const fmt = @import("fmt.zig");
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
@@ -57,8 +58,12 @@ pub fn main(init: std.process.Init) !void {
         try writer.interface.writeAll("const std = @import(\"std\");\n");
         try writer.interface.writeAll("const core = @import(\"core.zig\");\n");
         for (ns.dependencies.items) |dep| try writer.interface.print("const {s} = @import(\"{s}.zig\");\n", .{ dep, dep });
+        if (cli_options.emit_abi) try writer.interface.writeAll("const c = @import(\"c\");\n");
         try writer.interface.print("const {s} = @This();\n", .{ns.name});
         for (ns.infos.items) |*info| try writer.interface.print("{f}", .{info});
+        if (cli_options.emit_abi) {
+            for (ns.infos.items) |*info| try writeAbiTests(&writer.interface, info);
+        }
         try writer.interface.flush();
         std.log.info("[Done] {s}", .{file_name});
     }
@@ -114,6 +119,108 @@ fn openDirCreate(dir: Io.Dir, io: Io, sub_path: []const u8, open_options: Io.Dir
         },
         else => return err,
     };
+}
+
+fn writeAbiTests(writer: *Io.Writer, info: *gi.Info) Io.Writer.Error!void {
+    switch (info.*) {
+        .function => |*function| try writeAbiTest(writer, function),
+        .@"enum" => |*enum_info| {
+            try writeMethodAbiTests(writer, enum_info.methods.items);
+        },
+        .flags => |*flags| {
+            try writeMethodAbiTests(writer, flags.base.methods.items);
+        },
+        .interface => |*interface| {
+            try writeMethodAbiTests(writer, interface.methods.items);
+        },
+        .object => |*object| {
+            try writeMethodAbiTests(writer, object.methods.items);
+        },
+        .@"struct" => |*struct_info| {
+            try writeMethodAbiTests(writer, struct_info.methods.items);
+        },
+        .@"union" => |*union_info| {
+            try writeMethodAbiTests(writer, union_info.methods.items);
+        },
+        else => {},
+    }
+}
+
+fn writeMethodAbiTests(
+    writer: *Io.Writer,
+    methods: []gi.Function,
+) Io.Writer.Error!void {
+    for (methods) |*method| try writeAbiTest(writer, method);
+}
+
+fn writeAbiTest(writer: *Io.Writer, function: *gi.Function) Io.Writer.Error!void {
+    const callable = &function.callable;
+    const symbol = callable.symbol orelse return;
+    const is_method = callable.is_method;
+    const has_va_args = callable.args.items.len > 0 and callable.args.items[callable.args.items.len - 1].type_info.?.tag == .va_args;
+    const param_count = callable.args.items.len - @intFromBool(has_va_args) + @intFromBool(is_method) + @intFromBool(callable.can_throw_gerror);
+
+    try writer.print(
+        \\test "{s}" {{
+        \\    if (comptime @hasDecl(c, "{s}")) {{
+        \\        const cFn = @TypeOf(c.{s});
+        \\        try core.expectAbiFunction(cFn, {}, {});
+        \\        try core.expectAbiCompatible(
+        \\            core.abiFunctionReturnType(cFn),
+    , .{
+        symbol,
+        symbol,
+        symbol,
+        param_count,
+        has_va_args,
+    });
+
+    try writer.print("            {f},\n", .{fmt.AbiTypeFormatter{
+        .type = callable.return_type.?,
+        .mutable = true,
+        .nullable = callable.may_return_null or callable.return_type.?.tag == .glist or callable.return_type.?.tag == .gslist,
+    }});
+    try writer.writeAll("        );\n");
+
+    var param_index: usize = 0;
+    if (is_method) {
+        try writer.print(
+            "        try core.expectAbiCompatible(core.abiFunctionParamType(cFn, {d}), ?*anyopaque);\n",
+            .{param_index},
+        );
+        param_index += 1;
+    }
+    for (callable.args.items) |*arg| {
+        const arg_type = arg.type_info.?;
+        if (arg_type.tag == .va_args) continue;
+
+        try writer.print(
+            "        try core.expectAbiCompatible(core.abiFunctionParamType(cFn, {d}), ",
+            .{param_index},
+        );
+        try writer.print("{f}", .{fmt.AbiTypeFormatter{
+            .type = arg_type,
+            .mutable = arg.direction != .in,
+            .nullable = arg.may_be_null,
+        }});
+        try writer.writeAll(");\n");
+        param_index += 1;
+    }
+    if (callable.can_throw_gerror) {
+        try writer.print(
+            "        try core.expectAbiCompatible(core.abiFunctionParamType(cFn, {d}), ?*?*anyopaque);\n",
+            .{param_index},
+        );
+        param_index += 1;
+    }
+    std.debug.assert(param_index == param_count);
+    try writer.writeAll(
+        \\    } else {
+        \\        return error.SkipZigTest;
+        \\    }
+        \\}
+        \\
+    );
 }
 
 fn copyDir(source_dir: Io.Dir, dest_dir: Io.Dir, io: Io) !void {

@@ -7,6 +7,7 @@ const fatal = std.process.fatal;
 
 help: bool = false,
 version: bool = false,
+emit_abi: bool = false,
 namespaces: []const Namespace = &.{},
 output_dir: []const u8 = "gi",
 include_dirs: []const []const u8 = &.{},
@@ -25,6 +26,7 @@ const usage =
     \\  -o, --output <dir>    Place output into <dir>.
     \\  -I, --include <dir>   Add <dir> to search path.
     \\  -m, --manual <dir>    Add manual files from <dir>.
+    \\  --emit-abi            Emit tests comparing bindings with the C ABI.
     \\
 ;
 
@@ -67,6 +69,8 @@ pub fn parse(io: Io, allocator: Allocator, args: []const [:0]const u8) !CliOptio
                 options.help = true;
             } else if (std.mem.eql(u8, arg, "--version")) {
                 options.version = true;
+            } else if (std.mem.eql(u8, arg, "--emit-abi")) {
+                options.emit_abi = true;
             } else if (std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--output")) {
                 if (i + 1 >= args.len) fatal("expected argument after '{s}'", .{arg});
                 i += 1;

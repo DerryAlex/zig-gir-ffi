@@ -87,6 +87,203 @@ pub fn Extend(comptime Self: type) type {
     };
 }
 
+// ----------------
+// ABI check begin
+
+fn isHandle(comptime T: std.builtin.Type) bool {
+    if (T != .pointer) return false;
+    const child = @typeInfo(T.pointer.child);
+    if (child != .@"struct") return false;
+    const fields = child.@"struct".field_types;
+    return fields.len == 1 and fields[0] == c_int;
+}
+
+fn functionType(comptime T: type) type {
+    const info = @typeInfo(T);
+    return switch (info) {
+        .optional => functionType(info.optional.child),
+        .pointer => if (@typeInfo(info.pointer.child) == .@"fn")
+            info.pointer.child
+        else
+            @compileError(std.fmt.comptimePrint("expected a function pointer, found {s}", .{@typeName(T)})),
+        .@"fn" => T,
+        else => @compileError(std.fmt.comptimePrint("expected a function pointer, found {s}", .{@typeName(T)})),
+    };
+}
+
+pub fn abiFunctionParamCount(comptime T: type) usize {
+    return @typeInfo(functionType(T)).@"fn".param_types.len;
+}
+
+pub fn abiFunctionIsVarArgs(comptime T: type) bool {
+    return @typeInfo(functionType(T)).@"fn".attrs.varargs;
+}
+
+pub fn abiFunctionIsC(comptime T: type) bool {
+    return std.meta.eql(@typeInfo(functionType(T)).@"fn".attrs.@"callconv", .c);
+}
+
+pub fn abiFunctionReturnType(comptime T: type) type {
+    return @typeInfo(functionType(T)).@"fn".return_type.?;
+}
+
+pub fn abiFunctionParamType(comptime T: type, comptime index: usize) type {
+    return @typeInfo(functionType(T)).@"fn".param_types[index].?;
+}
+
+pub fn expectAbiFunction(comptime T: type, comptime param_count: usize, comptime is_var_args: bool) !void {
+    const actual_param_count = abiFunctionParamCount(T);
+    const actual_var_args = abiFunctionIsVarArgs(T);
+    if (!abiFunctionIsC(T)) {
+        std.debug.print("ABI mismatch: {s} does not use the C calling convention\n", .{@typeName(T)});
+        return error.AbiMismatch;
+    }
+    if (actual_param_count != param_count) {
+        std.debug.print(
+            "ABI mismatch: expected {d} parameters, found {d} in {s}\n",
+            .{ param_count, actual_param_count, @typeName(T) },
+        );
+        return error.AbiMismatch;
+    }
+    if (actual_var_args != is_var_args) {
+        std.debug.print(
+            "ABI mismatch: expected varargs={}, found varargs={} in {s}\n",
+            .{ is_var_args, actual_var_args, @typeName(T) },
+        );
+        return error.AbiMismatch;
+    }
+}
+
+pub fn expectAbiCompatible(comptime actual: type, comptime expected: type) !void {
+    if (comptime isAbiCompatible(actual, expected)) return;
+    std.debug.print(
+        "ABI mismatch: {s} is not compatible with {s}\n",
+        .{ @typeName(actual), @typeName(expected) },
+    );
+    return error.AbiMismatch;
+}
+
+/// Returns whether two types have compatible C ABI representations.
+pub fn isAbiCompatible(comptime U: type, comptime V: type) bool {
+    var typeinfo_u = @typeInfo(U);
+    var typeinfo_v = @typeInfo(V);
+
+    if (typeinfo_u == .@"opaque" or typeinfo_v == .@"opaque") return true;
+    if (typeinfo_u == .@"struct" and @sizeOf(U) == 0 and @hasField(U, "skip_zig_test")) return true;
+    if (typeinfo_v == .@"struct" and @sizeOf(V) == 0 and @hasField(V, "skip_zig_test")) return true;
+
+    if (typeinfo_u == .noreturn) typeinfo_u = @typeInfo(void);
+    if (typeinfo_v == .noreturn) typeinfo_v = @typeInfo(void);
+
+    if (typeinfo_u == .optional and @typeInfo(typeinfo_u.optional.child) == .pointer) {
+        typeinfo_u = @typeInfo(typeinfo_u.optional.child);
+    }
+    if (typeinfo_v == .optional and @typeInfo(typeinfo_v.optional.child) == .pointer) {
+        typeinfo_v = @typeInfo(typeinfo_v.optional.child);
+    }
+
+    if (typeinfo_u == .pointer and typeinfo_u.pointer.size == .one and @typeInfo(typeinfo_u.pointer.child) == .array) {
+        typeinfo_u = @typeInfo([*]@typeInfo(typeinfo_u.pointer.child).array.child);
+    }
+    if (typeinfo_v == .pointer and typeinfo_v.pointer.size == .one and @typeInfo(typeinfo_v.pointer.child) == .array) {
+        typeinfo_v = @typeInfo([*]@typeInfo(typeinfo_v.pointer.child).array.child);
+    }
+
+    if (typeinfo_u == .@"enum") typeinfo_u = @typeInfo(typeinfo_u.@"enum".tag_type);
+    if (typeinfo_v == .@"enum") typeinfo_v = @typeInfo(typeinfo_v.@"enum".tag_type);
+    if (typeinfo_u == .@"struct" and typeinfo_u.@"struct".layout == .@"packed") {
+        typeinfo_u = @typeInfo(typeinfo_u.@"struct".backing_integer.?);
+    }
+    if (typeinfo_v == .@"struct" and typeinfo_v.@"struct".layout == .@"packed") {
+        typeinfo_v = @typeInfo(typeinfo_v.@"struct".backing_integer.?);
+    }
+
+    if (typeinfo_u == .bool) typeinfo_u = @typeInfo(c_int);
+    if (typeinfo_v == .bool) typeinfo_v = @typeInfo(c_int);
+
+    if (isHandle(typeinfo_u) and typeinfo_v == .int) return true;
+    if (isHandle(typeinfo_v) and typeinfo_u == .int) return true;
+
+    if (@as(std.builtin.TypeId, typeinfo_u) != @as(std.builtin.TypeId, typeinfo_v)) return false;
+
+    switch (typeinfo_u) {
+        .type, .void, .bool, .comptime_float, .comptime_int => return true,
+        .int => {
+            const intinfo_u = typeinfo_u.int;
+            const intinfo_v = typeinfo_v.int;
+            if (intinfo_u.bits != intinfo_v.bits) return false;
+            if (intinfo_u.signedness != intinfo_v.signedness) {
+                // C char and flag types may be represented as either signed or unsigned.
+                if (intinfo_u.bits != 8 and intinfo_u.bits != 32) return false;
+            }
+            return true;
+        },
+        .float => return typeinfo_u.float.bits == typeinfo_v.float.bits,
+        .pointer => {
+            const pointerinfo_u = typeinfo_u.pointer;
+            const pointerinfo_v = typeinfo_v.pointer;
+            if (pointerinfo_u.size != .c and pointerinfo_v.size != .c) {
+                var has_anyopaque = false;
+                if (pointerinfo_u.size == .one and @typeInfo(pointerinfo_u.child) == .@"opaque") has_anyopaque = true;
+                if (pointerinfo_v.size == .one and @typeInfo(pointerinfo_v.child) == .@"opaque") has_anyopaque = true;
+                if (!has_anyopaque) {
+                    if (pointerinfo_u.size != pointerinfo_v.size) return false;
+                    if ((pointerinfo_u.sentinel() == null) != (pointerinfo_v.sentinel() == null)) return false;
+                }
+            } else if (pointerinfo_u.size == .slice or pointerinfo_v.size == .slice) {
+                return false;
+            }
+            return isAbiCompatible(pointerinfo_u.child, pointerinfo_v.child);
+        },
+        .array => {
+            const arrayinfo_u = typeinfo_u.array;
+            const arrayinfo_v = typeinfo_v.array;
+            return arrayinfo_u.len == arrayinfo_v.len and isAbiCompatible(arrayinfo_u.child, arrayinfo_v.child);
+        },
+        .@"struct" => return typeinfo_u.@"struct".layout == typeinfo_v.@"struct".layout and
+            @sizeOf(U) == @sizeOf(V) and
+            @alignOf(U) == @alignOf(V),
+        .optional => return isAbiCompatible(typeinfo_u.optional.child, typeinfo_v.optional.child),
+        .@"enum" => return U == V,
+        .@"union" => return typeinfo_u.@"union".layout == typeinfo_v.@"union".layout and
+            @sizeOf(U) == @sizeOf(V) and
+            @alignOf(U) == @alignOf(V),
+        .@"fn" => {
+            const fninfo_u = typeinfo_u.@"fn";
+            const fninfo_v = typeinfo_v.@"fn";
+            if (!std.meta.eql(fninfo_u.attrs.@"callconv", fninfo_v.attrs.@"callconv")) return false;
+            if (fninfo_u.attrs.varargs != fninfo_v.attrs.varargs) return false;
+            if (!fninfo_u.attrs.varargs and fninfo_u.param_types.len != fninfo_v.param_types.len) return false;
+
+            const params_len = @min(fninfo_u.param_types.len, fninfo_v.param_types.len);
+            inline for (0..params_len) |idx| {
+                const param_u = fninfo_u.param_types[idx] orelse return false;
+                const param_v = fninfo_v.param_types[idx] orelse return false;
+                if (!isAbiCompatible(param_u, param_v)) return false;
+            }
+
+            const return_type_u = fninfo_u.return_type orelse return false;
+            const return_type_v = fninfo_v.return_type orelse return false;
+            if (isAbiCompatible(return_type_u, return_type_v)) return true;
+
+            var return_info_u = @typeInfo(return_type_u);
+            var return_info_v = @typeInfo(return_type_v);
+            if (return_info_u == .optional and @typeInfo(return_info_u.optional.child) == .pointer) return_info_u = @typeInfo(return_info_u.optional.child);
+            if (return_info_v == .optional and @typeInfo(return_info_v.optional.child) == .pointer) return_info_v = @typeInfo(return_info_v.optional.child);
+            if (return_info_u != .pointer or return_info_v != .pointer) return false;
+
+            const object_u = return_info_u.pointer.child;
+            const object_v = return_info_v.pointer.child;
+            if (@typeInfo(object_u) != .@"struct" or @typeInfo(object_v) != .@"struct") return false;
+            return isA(object_v)(object_u) or isA(object_u)(object_v);
+        },
+        else => return false,
+    }
+}
+
+// ABI check end
+// --------------
+
 // --------------
 // subclass begin
 

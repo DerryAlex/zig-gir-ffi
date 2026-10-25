@@ -310,6 +310,66 @@ pub const TypeFormatter = struct {
     }
 };
 
+/// Formats a GIR type as a valid Zig type representing its C ABI shape.
+pub const AbiTypeFormatter = struct {
+    type: *gi.Type,
+    mutable: bool = false,
+    nullable: bool = false,
+
+    pub fn format(self: AbiTypeFormatter, writer: *Writer) Writer.Error!void {
+        const declared_pointer_depth = std.mem.count(u8, self.type.c_type, "*") +
+            @intFromBool(std.mem.containsAtLeast(u8, self.type.c_type, 1, "pointer"));
+        var pointer_depth: usize = if (declared_pointer_depth > 0)
+            declared_pointer_depth
+        else if (self.type.pointer)
+            self.type.pointer_level orelse 1
+        else
+            0;
+        if (self.type.tag == .va_list) pointer_depth = 1;
+        if (self.type.tag == .array and self.type.array_fixed_size != null) pointer_depth = @max(pointer_depth, 1);
+
+        if (pointer_depth == 0) {
+            if (self.type.tag == .interface and self.type.interface_is_callback) {
+                try writer.writeAll("?*anyopaque");
+                return;
+            }
+            try writer.print("{f}", .{TypeFormatter{
+                .type = self.type,
+                .mutable = self.mutable,
+                .nullable = self.nullable,
+            }});
+            return;
+        }
+
+        for (0..pointer_depth) |_| try writer.writeAll("?*");
+        switch (self.type.tag) {
+            .boolean, .int8, .uint8, .int16, .uint16, .int32, .uint32, .int64, .uint64, .float, .double, .gtype, .unichar, .long_double, .time_t, .pid_t, .uid_t => {
+                try writer.writeAll(formatTypeTag(self.type.tag));
+            },
+            .utf8, .filename => try writer.writeAll("u8"),
+            .array => {
+                if (self.type.array_type != .c) {
+                    try writer.writeAll("anyopaque");
+                } else if (self.type.param_type) |child| {
+                    var child_pointer_depth: usize = 0;
+                    if (declared_pointer_depth == 0 and child.pointer) child_pointer_depth = child.pointer_level orelse 1;
+                    for (0..child_pointer_depth) |_| try writer.writeAll("?*");
+                    switch (child.tag) {
+                        .boolean, .int8, .uint8, .int16, .uint16, .int32, .uint32, .int64, .uint64, .float, .double, .gtype, .unichar, .long_double, .time_t, .pid_t, .uid_t => {
+                            try writer.writeAll(formatTypeTag(child.tag));
+                        },
+                        .utf8, .filename => try writer.writeAll("u8"),
+                        else => try writer.writeAll("anyopaque"),
+                    }
+                } else {
+                    try writer.writeAll("anyopaque");
+                }
+            },
+            else => try writer.writeAll("anyopaque"),
+        }
+    }
+};
+
 // --- Arg, Callable and Callback ---
 pub const ArgFormatter = struct {
     arg: *gi.Arg,

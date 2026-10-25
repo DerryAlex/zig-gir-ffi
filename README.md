@@ -24,6 +24,22 @@ zig build run -- Gtk-3.0
 zig build run -- --help
 ```
 
+## ABI check
+
+Run the ABI checker with:
+
+```bash
+zig build abi-check
+```
+
+The step regenerates the Gtk binding and uses the official
+[`translate-c`](https://codeberg.org/ziglang/translate-c) package to translate
+`test/abi/c.h`. It then compares every introspected function's calling
+convention, arity, return type, and parameter types with the C declarations.
+GTK 4 development headers and `pkg-config` are required.
+Use `-Dabi-filter=<text>` to check only matching symbols while iterating on a
+single mismatch.
+
 *Note*: The typelib backend relies on `field_info_get_size` to work properly.
 Due to an [issue](https://gitlab.gnome.org/GNOME/gobject-introspection/-/issues/5) in gobject-introspection, a patched version of `g-ir-compiler` (or `gi-compile-repository`) may be required.
 As bitfields are not commonly found in GIR files, users can use typelibs from their package manager (e.g., `apt`, `msys2`) without recompiling.
